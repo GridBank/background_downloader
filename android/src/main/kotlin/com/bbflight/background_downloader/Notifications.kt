@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -429,6 +430,10 @@ object NotificationService {
     private val pendingNotifications = java.util.ArrayDeque<NotificationData>()
     private val scope = CoroutineScope(Dispatchers.Default)
     private var lastNotificationTime: Long = 0
+
+    /** The worker whose notification [processQueue] has dequeued and is showing */
+    @Volatile
+    private var inFlight: TaskJobContext? = null
     private var createdNotificationChannel = false
     private const val MIN_NOTIFICATION_INTERVAL_MS = 300L
 
@@ -455,16 +460,49 @@ object NotificationService {
                 delay(MIN_NOTIFICATION_INTERVAL_MS - timeSinceLastNotification)
             }
             val notificationData = mutex.withLock {
-                dequeueNextNotificationLocked(pendingNotifications)
+                dequeueNextNotificationLocked(pendingNotifications).also {
+                    inFlight = it?.taskWorker
+                }
             }
             if (notificationData != null) {
-                processNotificationData(notificationData)
+                try {
+                    processNotificationData(notificationData)
+                } finally {
+                    inFlight = null
+                }
                 lastNotificationTime = System.currentTimeMillis()
             } else {
                 break
             }
         }
     }
+
+    /**
+     * Suspends until no notification of [taskWorker] is queued or being shown, or until
+     * [timeoutMillis] has passed
+     *
+     * A UIDT job calls this before [android.app.job.JobService.jobFinished]: once the last job
+     * ends, a process the user swiped from recents is killed within milliseconds, which would
+     * leave the job's last 'running' notification in place of its final one
+     */
+    suspend fun awaitDelivered(taskWorker: TaskJobContext, timeoutMillis: Long) {
+        withTimeoutOrNull(timeoutMillis) {
+            while (mutex.withLock { isUndelivered(pendingNotifications, inFlight, taskWorker) }) {
+                delay(20)
+            }
+        }
+    }
+
+    /**
+     * True if a notification of [taskWorker] waits in [queue] or is [inFlight]
+     *
+     * Must be called while holding [mutex].
+     */
+    internal fun isUndelivered(
+        queue: java.util.ArrayDeque<NotificationData>,
+        inFlight: TaskJobContext?,
+        taskWorker: TaskJobContext
+    ): Boolean = inFlight === taskWorker || queue.any { it.taskWorker === taskWorker }
 
     /**
      * Pops the next [NotificationData] from [queue], collapsing subsequent updates

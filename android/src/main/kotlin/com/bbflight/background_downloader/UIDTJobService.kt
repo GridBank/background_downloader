@@ -10,7 +10,9 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 class UIDTJobService : JobService() {
@@ -62,6 +64,11 @@ class UIDTJobService : JobService() {
                 runner.run()
                 Log.d(TaskRunner.TAG, "UIDT JobService finished for taskId ${jobContext.task.taskId}")
             } finally {
+                if (!jobContext.isStopped) {
+                    withContext(NonCancellable) {
+                        NotificationService.awaitDelivered(jobContext, timeoutMillis = 2000)
+                    }
+                }
                 jobs.remove(params.jobId)
                 jobContexts.remove(params.jobId)
                 jobFinished(params, false) // retries managed internally

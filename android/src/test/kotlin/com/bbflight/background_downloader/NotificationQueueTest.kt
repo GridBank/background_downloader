@@ -3,8 +3,10 @@ package com.bbflight.background_downloader
 import android.app.Notification
 import android.content.Context
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.ArrayDeque
 
@@ -109,5 +111,35 @@ class NotificationQueueTest {
         val first = NotificationService.dequeueNextNotificationLocked(queue)
         assertSame(secondUpdate, first)
         assertEquals(0, queue.size)
+    }
+
+    @Test
+    fun jobWithQueuedNotificationIsUndelivered() {
+        val job1 = FakeJobContext(notificationId = 42, runInForeground = true)
+        val job2 = FakeJobContext(notificationId = 42, runInForeground = true)
+        val queue = ArrayDeque<NotificationData>().apply {
+            add(NotificationData(job2, NotificationType.running, null))
+            add(NotificationData(job1, NotificationType.complete, null))
+        }
+
+        assertTrue(NotificationService.isUndelivered(queue, inFlight = null, taskWorker = job1))
+    }
+
+    @Test
+    fun jobWhoseNotificationIsBeingShownIsUndelivered() {
+        val job1 = FakeJobContext(notificationId = 42, runInForeground = true)
+
+        assertTrue(NotificationService.isUndelivered(ArrayDeque(), inFlight = job1, taskWorker = job1))
+    }
+
+    @Test
+    fun jobWithOnlyOtherJobsNotificationsPendingIsDelivered() {
+        val job1 = FakeJobContext(notificationId = 42, runInForeground = true)
+        val job2 = FakeJobContext(notificationId = 42, runInForeground = true)
+        val queue = ArrayDeque<NotificationData>().apply {
+            add(NotificationData(job2, NotificationType.running, null))
+        }
+
+        assertFalse(NotificationService.isUndelivered(queue, inFlight = job2, taskWorker = job1))
     }
 }
