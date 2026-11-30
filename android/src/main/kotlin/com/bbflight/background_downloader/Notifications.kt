@@ -116,7 +116,9 @@ class GroupNotification(
     /** NotificationId derived from group name */
     val notificationId get() = "groupNotification$name".hashCode()
 
-    /** Total number of notifications in this group */
+    /** Total number of notifications in this group. A canceled task leaves
+     * the group, so it does not count
+     */
     val numTotal get() = notifications.size
 
     /** Progress of the group, from 0 to 1: a finished task counts whole and a
@@ -169,6 +171,9 @@ class GroupNotification(
     /** Update a [task] and [notificationType] to this group,
      * and return True if this led to change in [groupState]
      *
+     * A [NotificationType.canceled] task is removed from the group, so it counts
+     * neither as finished nor towards [numTotal]
+     *
      * Must be synchronized to avoid concurrent modification
      */
     fun update(task: Task, notificationType: NotificationType): Boolean {
@@ -176,7 +181,11 @@ class GroupNotification(
             return false
         }
         val priorState = groupState
-        notifications[task] = notificationType
+        if (notificationType == NotificationType.canceled) {
+            notifications.remove(task)
+        } else {
+            notifications[task] = notificationType
+        }
         taskProgress.remove(task.taskId)
         return priorState != groupState
     }
@@ -766,7 +775,8 @@ object NotificationService {
                 taskWorker.notificationId = groupNotification.notificationId
                 val hasError = groupNotification.hasError
                 val isFinished = groupNotification.isFinished
-                val notification = if (isFinished) {
+                // a group whose tasks were all canceled has nothing to show
+                val notification = if (groupNotification.numTotal == 0) null else if (isFinished) {
                     if (hasError) groupNotification.notificationConfig.error else groupNotification.notificationConfig.complete
                 } else groupNotification.notificationConfig.running
                 if (notification == null) {

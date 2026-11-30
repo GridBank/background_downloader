@@ -89,14 +89,65 @@ class GroupNotificationTest {
         assertFalse(group.isFinished)
         assertFalse(group.hasError)
 
-        // Finish t2 as canceled (as in issue #756)
+        // Finish t2 as canceled (as in issue #756): it leaves the group
         assertTrue(group.update(t2, NotificationType.canceled))
-        assertEquals(2, group.numTotal)
-        assertEquals(2, group.numFinished)
+        assertEquals(1, group.numTotal)
+        assertEquals(1, group.numFinished)
         assertEquals(1.0, group.progress, 0.001)
         assertTrue(group.isFinished)
         assertFalse(group.hasError)
         assertTrue(group.runningTasks.isEmpty())
+    }
+
+    @Test
+    fun groupNotificationCanceledTaskLeavesGroup() {
+        val group = GroupNotification("testGroup", createNotificationConfig())
+        val t1 = createTask("1")
+        val t2 = createTask("2")
+        val t3 = createTask("3")
+        group.update(t1, NotificationType.running)
+        group.update(t2, NotificationType.running)
+        group.update(t3, NotificationType.running)
+        group.update(t1, NotificationType.complete)
+        group.updateProgress(t2, 0.5, now = 0)
+
+        // A canceled task neither counts as finished nor towards the total
+        assertTrue(group.update(t2, NotificationType.canceled))
+        assertEquals(2, group.numTotal)
+        assertEquals(1, group.numFinished)
+        assertEquals(0.5, group.progress, 0.001)
+        assertFalse(group.isFinished)
+        assertEquals(setOf(t3), group.runningTasks)
+
+        // A second cancel update for the same task changes nothing
+        assertFalse(group.update(t2, NotificationType.canceled))
+
+        // Nor does progress it reports after its cancel
+        assertFalse(group.updateProgress(t2, 0.9, now = 5000))
+        assertEquals(0.5, group.progress, 0.001)
+
+        // Canceling the last running task finishes the group with what is left
+        assertTrue(group.update(t3, NotificationType.canceled))
+        assertEquals(1, group.numTotal)
+        assertEquals(1, group.numFinished)
+        assertTrue(group.isFinished)
+        assertFalse(group.hasError)
+    }
+
+    @Test
+    fun groupNotificationAllTasksCanceledEmptiesGroup() {
+        val group = GroupNotification("testGroup", createNotificationConfig())
+        val t1 = createTask("1")
+        val t2 = createTask("2")
+        group.update(t1, NotificationType.running)
+        group.update(t2, NotificationType.running)
+
+        group.update(t1, NotificationType.canceled)
+        assertTrue(group.update(t2, NotificationType.canceled))
+        assertEquals(0, group.numTotal)
+        assertEquals(0, group.numFinished)
+        assertTrue(group.isFinished)
+        assertFalse(group.hasError)
     }
 
     @Test
@@ -117,7 +168,8 @@ class GroupNotificationTest {
 
         // t2 canceled
         group.update(t2, NotificationType.canceled)
-        assertEquals(2, group.numFinished)
+        assertEquals(1, group.numTotal)
+        assertEquals(1, group.numFinished)
         assertEquals(1, group.numFailed)
         assertTrue(group.isFinished)
         assertTrue(group.hasError)
