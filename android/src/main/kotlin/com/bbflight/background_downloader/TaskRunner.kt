@@ -286,12 +286,15 @@ open class TaskRunner(
                 if (modifiedStatus.isFinalState()) {
                     // Store final status locally before removing task from keyTasksMap so that if
                     // the process dies before Dart persists the update, resumeFromBackground will
-                    // replay it instead of rescheduleKilledTasks re-enqueuing a finished task
+                    // replay it instead of rescheduleKilledTasks re-enqueuing a finished task.
+                    // Written synchronously: a process swiped from recents is killed within
+                    // milliseconds of its last UIDT job ending, before an apply() reaches disk
                     storeLocally(
                         BDPlugin.keyStatusUpdateMap,
                         task.taskId,
                         statusUpdateJson,
-                        prefs
+                        prefs,
+                        commit = true
                     )
                 }
                 val arg = taskStatusUpdate.argList
@@ -443,19 +446,22 @@ open class TaskRunner(
 
         /**
          * Store the [item] in preferences under [prefsKey], keyed by [taskId]
+         *
+         * With [commit], the write reaches disk before this returns
          */
         private fun storeLocally(
             prefsKey: String,
             taskId: String,
             item: String,
-            prefs: SharedPreferences
+            prefs: SharedPreferences,
+            commit: Boolean = false
         ) {
             BDPlugin.prefsLock.write {
                 // add the data to a map keyed by taskId
                 val jsonString = prefs.getString(prefsKey, "{}") as String
                 val mapByTaskId = bdJson.decodeFromString<MutableMap<String, String>>(jsonString)
                 mapByTaskId[taskId] = item
-                prefs.edit {
+                prefs.edit(commit = commit) {
                     putString(
                         prefsKey, bdJson.encodeToString<MutableMap<String, String>>(mapByTaskId)
                     )
