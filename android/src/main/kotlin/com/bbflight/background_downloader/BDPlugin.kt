@@ -1701,7 +1701,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                                 notificationConfigJsonString
                             )
                             else null
-                        if (notificationConfig?.tapOpensFile == true && activity != null) {
+                        // a group notification stands for many files, not the one its tap carries
+                        val isGroup = notificationConfig?.groupNotificationId?.isNotEmpty() == true
+                        if (notificationConfig?.tapOpensFile == true && !isGroup && activity != null) {
                             val (_, uri) = UriUtils.unpack(task.filename)
                             val filePathOrUri = uri?.toString() ?: task.filePath(activity!!)
                             doOpenFile(activity!!, filePathOrUri, getMimeType(filePathOrUri))

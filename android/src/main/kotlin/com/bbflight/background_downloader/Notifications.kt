@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.annotation.Keep
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.Builder
 import androidx.core.app.NotificationManagerCompat
@@ -434,6 +435,13 @@ object NotificationService {
 
     private const val notificationChannelId = "background_downloader"
 
+    /** Channel for the notification that a task or group has finished, which alerts the user
+     * (sound) where progress updates on [notificationChannelId] stay silent. A channel of its
+     * own because an existing channel's importance cannot be raised, and so users can mute
+     * either one separately
+     */
+    private const val finishedNotificationChannelId = "background_downloader_finished"
+
     private val mutex = Mutex()
     private val queue = Channel<Unit>(Channel.CONFLATED)
     private val pendingNotifications = java.util.ArrayDeque<NotificationData>()
@@ -666,9 +674,10 @@ object NotificationService {
             NotificationType.paused -> R.drawable.outline_pause_24
             NotificationType.canceled -> R.drawable.outline_cancel_24
         }
-        val builder = Builder(
-            taskWorker.appContext, notificationChannelId
-        ).setPriority(NotificationCompat.PRIORITY_LOW).setSmallIcon(iconDrawable)
+        val channelId = channelFor(notificationType)
+        val builder = Builder(taskWorker.appContext, channelId)
+            .setPriority(if (channelId == finishedNotificationChannelId) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_LOW)
+            .setSmallIcon(iconDrawable)
             .setShowWhen(notificationType != NotificationType.running)
             .setSilent(appIsInForeground())
         if (notificationType == NotificationType.running) {
@@ -792,8 +801,10 @@ object NotificationService {
                         if (taskWorker.task.isDownloadTask()) R.drawable.outline_file_download_24 else R.drawable.outline_file_upload_24
                     }
                     val builder = Builder(
-                        taskWorker.appContext, notificationChannelId
-                    ).setPriority(NotificationCompat.PRIORITY_LOW).setSmallIcon(iconDrawable)
+                        taskWorker.appContext,
+                        if (isFinished) finishedNotificationChannelId else notificationChannelId
+                    ).setPriority(if (isFinished) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_LOW)
+                        .setSmallIcon(iconDrawable)
                         .setShowWhen(isFinished)
                         .setSilent(appIsInForeground())
                     // title and body interpolation of tokens
@@ -1035,8 +1046,9 @@ object NotificationService {
         groupNotification: GroupNotification,
         builder: Builder
     ) {
-        // add tap action for all notifications
-        addTapIntent(taskWorker, "", notificationType, builder)
+        // add tap action for all notifications, carrying the task whose update last changed the
+        // group, so the tap reaches the group's notification tap callback
+        addTapIntent(taskWorker, bdJson.encodeToString<Task>(taskWorker.task), notificationType, builder)
         // add cancel button for running notification
         if (notificationType == NotificationType.running) {
             val cancelBundle = Bundle().apply {
@@ -1130,33 +1142,61 @@ object NotificationService {
     }
 
     /**
-     * Create the notification channel to use for download notifications
+     * Create the notification channels to use for download notifications: a silent one for
+     * progress, and one that alerts for finished tasks
      */
     private fun createNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val notificationManager: NotificationManager = context.getSystemService(
                 Context.NOTIFICATION_SERVICE
             ) as NotificationManager
-            val name = context.getString(R.string.bg_downloader_notification_channel_name)
-            val descriptionText = context.getString(
-                R.string.bg_downloader_notification_channel_description
+            registerChannel(
+                context,
+                notificationManager,
+                notificationChannelId,
+                R.string.bg_downloader_notification_channel_name,
+                R.string.bg_downloader_notification_channel_description,
+                NotificationManager.IMPORTANCE_LOW
             )
-            // Keep the importance of an existing channel (e.g. pre-created by the app),
-            // as re-creating it with a lower importance would downgrade it.
-            // Name and description are still updated, e.g. after a locale change
-            val importance =
-                notificationManager.getNotificationChannel(notificationChannelId)?.importance
-                    ?: NotificationManager.IMPORTANCE_LOW
-            val channel = NotificationChannel(
-                notificationChannelId, name, importance
-            ).apply {
-                description = descriptionText
-            }
-            // Register the channel with the system
-            notificationManager.createNotificationChannel(channel)
+            registerChannel(
+                context,
+                notificationManager,
+                finishedNotificationChannelId,
+                R.string.bg_downloader_finished_notification_channel_name,
+                R.string.bg_downloader_finished_notification_channel_description,
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
         }
         createdNotificationChannel = true
     }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun registerChannel(
+        context: Context,
+        notificationManager: NotificationManager,
+        channelId: String,
+        nameResource: Int,
+        descriptionResource: Int,
+        defaultImportance: Int
+    ) {
+        // Keep the importance of an existing channel (e.g. pre-created by the app),
+        // as re-creating it with a lower importance would downgrade it.
+        // Name and description are still updated, e.g. after a locale change
+        val importance =
+            notificationManager.getNotificationChannel(channelId)?.importance ?: defaultImportance
+        val channel = NotificationChannel(
+            channelId, context.getString(nameResource), importance
+        ).apply {
+            description = context.getString(descriptionResource)
+        }
+        notificationManager.createNotificationChannel(channel)
+    }
+
+    /** The channel for a notification of [notificationType]: finished ones alert, others not */
+    private fun channelFor(notificationType: NotificationType) =
+        if (notificationType == NotificationType.complete || notificationType == NotificationType.error) {
+            finishedNotificationChannelId
+        } else notificationChannelId
 
     /**
      * Returns the notificationType related to this [status]
