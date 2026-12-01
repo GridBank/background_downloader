@@ -1014,7 +1014,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                         os_log("Could not extract notification config for notification tap on .complete", log: log, type: .info)
                         return
                     }
-                    if notificationConfig.tapOpensFile {
+                    // a group notification stands for many files, not the one its tap carries
+                    if notificationConfig.tapOpensFile && notificationConfig.groupNotificationId.isEmpty {
                         let unpacked = unpack(packedString: task.filename)
                         var filePath: String? = nil
                         if let uri = unpacked.uri {

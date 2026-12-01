@@ -86,7 +86,8 @@ actor GroupNotification {
         }
     }
     
-    /// Total number of notifications in this group
+    /// Total number of notifications in this group. A canceled task leaves
+    /// the group, so it does not count
     var numTotal: Int {
         get {
             return notifications.count
@@ -165,12 +166,19 @@ actor GroupNotification {
     
     /// Update a [task] and [notificationType] to this group,
     /// and return True if this led to change in [groupState]
+    ///
+    /// A [NotificationType.canceled] task is removed from the group, so it counts
+    /// neither as finished nor towards [numTotal]
     func update(task: Task, notificationType: NotificationType) -> Bool {
         guard notifications[task] != notificationType else {
             return false
         }
         let priorState = groupState
-        notifications[task] = notificationType
+        if notificationType == .canceled {
+            notifications.removeValue(forKey: task)
+        } else {
+            notifications[task] = notificationType
+        }
         return priorState != groupState
     }
 }
@@ -188,9 +196,52 @@ enum NotificationCategory : String, CaseIterable {
 /// List of all category identifiers
 let ourCategories = NotificationCategory.allCases.map { $0.rawValue }
 
+/// Notification updates still being posted.
+///
+/// Once the background URLSession's completion handler is called, iOS may suspend the app at any
+/// moment. An update still in flight then only reaches the notification center when the app runs
+/// again — usually when the user opens it, long after the transfer finished. The handler therefore
+/// waits for these first, see [awaitDelivered].
+enum PendingNotifications {
+    private static var posts: [UUID : _Concurrency.Task<Void, Never>] = [:]
+    private static let lock = NSLock()
+
+    /// Starts [post] and tracks it until it completes
+    static func track(_ post: @escaping @MainActor () async -> Void) {
+        let id = UUID()
+        // the lock is held until the task is registered, so its own removal always comes after
+        lock.lock()
+        defer { lock.unlock() }
+        posts[id] = _Concurrency.Task { @MainActor in
+            await post()
+            lock.withLock { _ = posts.removeValue(forKey: id) }
+        }
+    }
+
+    /// Waits until every update tracked so far has been posted, or [timeout] seconds have passed
+    static func awaitDelivered(timeout: TimeInterval) async {
+        let pending = lock.withLock { Array(posts.values) }
+        if pending.isEmpty {
+            return
+        }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for post in pending {
+                    await post.value
+                }
+            }
+            group.addTask {
+                try? await _Concurrency.Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+}
+
 /// Update notification for this [task], based on [notificationType] and [notificationConfig]
 func updateNotification(task: Task, notificationType: NotificationType, notificationConfig: NotificationConfig?) {
-    _Concurrency.Task { @MainActor in // run using concurrency on main thread
+    PendingNotifications.track { // run using concurrency on main thread
         if (await getPermissionStatus(for: .notifications)) != .granted {
             return
         }
@@ -264,7 +315,10 @@ func updateGroupNotification(
         let hasError = await groupNotification.hasError
         let isFinished = await groupNotification.isFinished
         var notification: NotificationContents?
-        if isFinished {
+        if await groupNotification.numTotal == 0 {
+            // a group whose tasks were all canceled has nothing to show
+            notification = nil
+        } else if isFinished {
             if hasError {
                 notification = groupNotification.notificationConfig.error
             } else {
@@ -294,6 +348,19 @@ func updateGroupNotification(
                 content.categoryIdentifier = !isFinished
                     ? NotificationCategory.runningWithoutPause.rawValue
                     : (hasError ? NotificationCategory.error.rawValue : NotificationCategory.complete.rawValue)
+                if isFinished {
+                    // the group's outcome is what the user waits for; a silent banner is easily
+                    // missed. Running updates stay silent, as they are re-posted as the group moves
+                    content.sound = .default
+                }
+                // the task whose update last changed the group, so a tap reaches the group's
+                // notification tap callback, as on Android
+                let groupNotificationType: NotificationType = !isFinished ? .running : (hasError ? .error : .complete)
+                content.userInfo = [
+                    "task": jsonStringFor(task: task) ?? "",
+                    "notificationConfig": jsonStringFor(notificationConfig: groupNotification.notificationConfig) ?? "",
+                    "notificationType": groupNotificationType.rawValue
+                ]
                 let request = UNNotificationRequest(identifier: notificationId,
                                                     content: content, trigger: nil)
                 do {
@@ -307,10 +374,13 @@ func updateGroupNotification(
             notificationCenter.removeDeliveredNotifications(withIdentifiers: [notificationId])
         }
         if isFinished {
-            // remove only if not re-activated within 5 seconds
-            try? await _Concurrency.Task.sleep(nanoseconds: 5_000_000_000)
-            if await groupNotification.isFinished {
-                GroupNotification.remove(named: groupNotificationId)
+            // remove only if not re-activated within 5 seconds. Detached from this update, so a
+            // caller waiting for the notification to be posted does not wait for this too
+            _Concurrency.Task {
+                try? await _Concurrency.Task.sleep(nanoseconds: 5_000_000_000)
+                if await groupNotification.isFinished {
+                    GroupNotification.remove(named: groupNotificationId)
+                }
             }
         }
     }

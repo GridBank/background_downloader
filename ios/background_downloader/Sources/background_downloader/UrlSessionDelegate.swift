@@ -473,8 +473,13 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     //MARK: URLSessionDelegate
     
     /// Upon completion of download of all files, call the completion handler
+    ///
+    /// iOS may suspend the app as soon as the handler is called, so notifications for the
+    /// tasks that just finished are posted first: one left in flight would only appear once the
+    /// user opens the app again
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        DispatchQueue.main.async {
+        _Concurrency.Task { @MainActor in
+            await PendingNotifications.awaitDelivered(timeout: 2)
             guard
                 let handler = UrlSessionDelegate.backgroundCompletionHandler,
                 session.configuration.identifier == UrlSessionDelegate.sessionIdentifier
