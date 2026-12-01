@@ -37,7 +37,7 @@ The `configureNotification` call configures notification behavior for all tasks.
 ### ⚠️ Android 14+ User-Initiated Data Transfer (UIDT) Requirement
 On Android 14+ (API 34+), tasks configured with `TransferHint.userInitiated` or `priority: 0` run as User-Initiated Data Transfer jobs. The Android OS **requires** an active user-visible notification for all UIDT jobs. If a UIDT task is enqueued without a notification configuration, Android may fail to schedule it as UIDT or cancel the job. Therefore, whenever using `TransferHint.userInitiated` or `priority: 0`, ensure that a notification is configured (either globally via `configureNotification`, per group, or on `task.notificationConfig`).
 
-Make sure to check for, and if necessary request, permission to display notifications - see [permissions](permissions.md). For Android, starting with API 33, you need to add `<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />` to your app's `AndroidManifest.xml`. Also on Android you can localize the button text by overriding string resources `bg_downloader_cancel`, `bg_downloader_pause`, `bg_downloader_resume` and descriptions `bg_downloader_notification_channel_name`, `bg_downloader_notification_channel_description`. Localization on iOS can be done through [configuration](CONFIG.md).
+Make sure to check for, and if necessary request, permission to display notifications - see [permissions](permissions.md). For Android, starting with API 33, you need to add `<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />` to your app's `AndroidManifest.xml`. Also on Android you can localize the button text by overriding string resources `bg_downloader_cancel`, `bg_downloader_pause`, `bg_downloader_resume` and descriptions `bg_downloader_notification_channel_name`, `bg_downloader_notification_channel_description`, `bg_downloader_finished_notification_channel_name` and `bg_downloader_finished_notification_channel_description`. Localization on iOS can be done through [configuration](CONFIG.md).
 
 ## Grouping notifications
 
@@ -60,9 +60,11 @@ await FileDownloader().enqueue(DownloadTask(
             group: 'bunchOfFiles'));
 ```
 
-All tasks in group `bunchOfFiles` will now use the notification group configuration with ID `myNotificationGroup`. Any other task that uses a configuration with `groupNotificationId` set to 'myGroupNotification' will also be added to that group notification. Notification tap detection is not implemented for notification groups.
+All tasks in group `bunchOfFiles` will now use the notification group configuration with ID `myNotificationGroup`. Any other task that uses a configuration with `groupNotificationId` set to 'myGroupNotification' will also be added to that group notification. Tapping a group notification calls the group's `taskNotificationTapCallback` with the task whose update last changed the group and the group's notification type (`running`, `complete` or `error`). `tapOpensFile` does not apply to group notifications.
 
-__On Android__, a canceled task leaves the group: it no longer counts towards `{numTotal}` or `{numFinished}`, and once every task in the group is canceled the notification is removed.
+__On Android__, progress notifications post silently on one channel, and `complete` and `error` notifications on a second channel that alerts (sound, at the default importance), so the user hears when a task or group finishes and can mute either kind in the system settings. While the app is in the foreground both post silently. __On iOS__, a group's `complete` or `error` notification plays the default sound.
+
+A canceled task leaves the group: it no longer counts towards `{numTotal}` or `{numFinished}`, and once every task in the group is canceled the notification is removed.
 
 __On Android__, the group's `{progress}` and progress bar count each finished task as whole and each running task as far as it got, so they move while the tasks run rather than only when one finishes. Progress alone updates the notification at most once per second, and only when it changes by a whole percent.
 
@@ -119,4 +121,4 @@ or if using Objective C, add to `AppDelegate.m`:
 
 __On Android__: Starting with API 33, you need to add `<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />` to your app's `AndroidManifest.xml`
 
-If needed, localize the button text by overriding string resources `bg_downloader_cancel`, `bg_downloader_pause`, `bg_downloader_resume` and descriptions `bg_downloader_notification_channel_name`, `bg_downloader_notification_channel_description`. Optionally, supply your own notification icons by creating a version of the icons defined in `android/src/main/res/drawable`, e.g. `outline_download_done_24.xml`, and add those to your own app's `android/src/main/res/drawable` under the same name.
+If needed, localize the button text by overriding string resources `bg_downloader_cancel`, `bg_downloader_pause`, `bg_downloader_resume` and descriptions `bg_downloader_notification_channel_name`, `bg_downloader_notification_channel_description`, `bg_downloader_finished_notification_channel_name` and `bg_downloader_finished_notification_channel_description`. Optionally, supply your own notification icons by creating a version of the icons defined in `android/src/main/res/drawable`, e.g. `outline_download_done_24.xml`, and add those to your own app's `android/src/main/res/drawable` under the same name.
