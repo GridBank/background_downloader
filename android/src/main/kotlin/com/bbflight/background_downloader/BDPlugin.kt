@@ -445,18 +445,19 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                                 // remove outstanding notification for task or group
                                 val notificationGroup =
                                     NotificationService.groupNotificationWithTaskId(taskId)
-                                with(NotificationManagerCompat.from(context)) {
-                                    if (notificationGroup == null) {
-                                        cancel(task.taskId.hashCode())
-                                    } else {
-                                        // update notification for group
-                                        NotificationService.createUpdateNotificationWorker(
-                                            context,
-                                            bdJson.encodeToString(task),
-                                            bdJson.encodeToString(notificationGroup.notificationConfig),
-                                            TaskStatus.canceled.ordinal
-                                        )
-                                    }
+                                if (notificationGroup == null) {
+                                    NotificationService.cancelNotificationPair(
+                                        context,
+                                        task.taskId.hashCode()
+                                    )
+                                } else {
+                                    // update notification for group
+                                    NotificationService.createUpdateNotificationWorker(
+                                        context,
+                                        bdJson.encodeToString(task),
+                                        bdJson.encodeToString(notificationGroup.notificationConfig),
+                                        TaskStatus.canceled.ordinal
+                                    )
                                 }
                                 jobScheduler.cancel(jobInfo.id)
                                 jobCanceled = true
@@ -501,18 +502,19 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         // remove outstanding notification for task or group
                         val notificationGroup =
                             NotificationService.groupNotificationWithTaskId(taskId)
-                        with(NotificationManagerCompat.from(context)) {
-                            if (notificationGroup == null) {
-                                cancel(task.taskId.hashCode())
-                            } else {
-                                // update notification for group
-                                NotificationService.createUpdateNotificationWorker(
-                                    context,
-                                    bdJson.encodeToString(task),
-                                    bdJson.encodeToString(notificationGroup.notificationConfig),
-                                    TaskStatus.canceled.ordinal
-                                )
-                            }
+                        if (notificationGroup == null) {
+                            NotificationService.cancelNotificationPair(
+                                context,
+                                task.taskId.hashCode()
+                            )
+                        } else {
+                            // update notification for group
+                            NotificationService.createUpdateNotificationWorker(
+                                context,
+                                bdJson.encodeToString(task),
+                                bdJson.encodeToString(notificationGroup.notificationConfig),
+                                TaskStatus.canceled.ordinal
+                            )
                         }
                     } else {
                         Log.d(TAG, "Could not find task with taskId $taskId to cancel")
@@ -937,18 +939,19 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                             // remove outstanding notification for task or group
                             val notificationGroup =
                                 NotificationService.groupNotificationWithTaskId(task.taskId)
-                            with(NotificationManagerCompat.from(applicationContext)) {
-                                if (notificationGroup == null) {
-                                    cancel(task.taskId.hashCode())
-                                } else {
-                                    // update notification for group
-                                    NotificationService.createUpdateNotificationWorker(
-                                        applicationContext,
-                                        bdJson.encodeToString(task),
-                                        bdJson.encodeToString(notificationGroup.notificationConfig),
-                                        TaskStatus.canceled.ordinal
-                                    )
-                                }
+                            if (notificationGroup == null) {
+                                NotificationService.cancelNotificationPair(
+                                    applicationContext,
+                                    task.taskId.hashCode()
+                                )
+                            } else {
+                                // update notification for group
+                                NotificationService.createUpdateNotificationWorker(
+                                    applicationContext,
+                                    bdJson.encodeToString(task),
+                                    bdJson.encodeToString(notificationGroup.notificationConfig),
+                                    TaskStatus.canceled.ordinal
+                                )
                             }
                             jobScheduler.cancel(jobInfo.id)
                             counter++

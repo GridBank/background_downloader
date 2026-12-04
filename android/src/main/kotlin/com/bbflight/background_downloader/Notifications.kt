@@ -305,9 +305,7 @@ class NotificationReceiver : BroadcastReceiver() {
                 if (taskJsonString != null) {
                     val task = bdJson.decodeFromString<Task>(taskJsonString)
                     BDPlugin.cancelInactiveTask(context, task)
-                    with(NotificationManagerCompat.from(context)) {
-                        cancel(task.taskId.hashCode())
-                    }
+                    NotificationService.cancelNotificationPair(context, task.taskId.hashCode())
                 } else {
                     Log.d(TAG, "task was null")
                 }
@@ -436,11 +434,36 @@ object NotificationService {
     private const val notificationChannelId = "background_downloader"
 
     /** Channel for the notification that a task or group has finished, which alerts the user
-     * (sound) where progress updates on [notificationChannelId] stay silent. A channel of its
-     * own because an existing channel's importance cannot be raised, and so users can mute
-     * either one separately
+     * (sound and heads-up banner) where progress updates on [notificationChannelId] stay silent.
+     * A channel of its own because an existing channel's importance cannot be raised, and so users
+     * can mute either one separately
      */
     private const val finishedNotificationChannelId = "background_downloader_finished"
+
+    /**
+     * Distinct notification ID for non-running notifications (`complete`, `error`, `paused`,
+     * `canceled`), derived from [runningNotificationId] so the finished notification posts as a
+     * fresh alert (triggering sound and heads-up) and is never removed when a foreground service
+     * or UIDT job tears down [runningNotificationId]
+     */
+    internal fun resultNotificationId(runningNotificationId: Int): Int {
+        val candidate = runningNotificationId xor Int.MIN_VALUE
+        return if (candidate == 0) 1 else candidate
+    }
+
+    /**
+     * Cancel both the running notification and any associated finished/paused/canceled
+     * notification derived from [runningNotificationId], and remove their tap entries
+     */
+    internal fun cancelNotificationPair(context: Context, runningNotificationId: Int) {
+        val resultId = resultNotificationId(runningNotificationId)
+        with(NotificationManagerCompat.from(context)) {
+            cancel(runningNotificationId)
+            cancel(resultId)
+        }
+        NotificationTapStore.remove(context, runningNotificationId)
+        NotificationTapStore.remove(context, resultId)
+    }
 
     private val mutex = Mutex()
     private val queue = Channel<Unit>(Channel.CONFLATED)
@@ -535,27 +558,51 @@ object NotificationService {
         }
         var candidate = queue.removeFirst()
         // if the candidate is a progress update, check if there are more
-        // progress updates for the same notificationId in the queue
-        // and if so, use the last one
+        // updates for the same notificationId in the queue
         if (candidate.notificationType == NotificationType.running) {
             val iterator = queue.iterator()
             while (iterator.hasNext()) {
                 val next = iterator.next()
-                if (next.taskWorker.notificationId == candidate.taskWorker.notificationId) {
+                val targetsCandidate =
+                    next.notificationId == candidate.notificationId ||
+                        next.cancelNotificationId == candidate.notificationId
+                if (targetsCandidate) {
                     val canCollapseAcrossWorkers =
                         next.taskWorker === candidate.taskWorker ||
                             (!candidate.taskWorker.runInForeground && !next.taskWorker.runInForeground)
-                    if (next.notificationType == NotificationType.running) {
+                    if (next.notificationType == NotificationType.running &&
+                        next.notificationId == candidate.notificationId
+                    ) {
                         // Only collapse updates from the same worker (or non-foreground workers),
                         // so foreground/UIDT jobs sharing a group notificationId never lose their
                         // required setForegroundNotification call.
                         if (canCollapseAcrossWorkers) {
                             // Found a newer progress update, supersede the current candidate
-                            candidate = next
+                            // while preserving any pending cancel of a prior result notification
+                            candidate =
+                                if (next.cancelNotificationId == null && candidate.cancelNotificationId != null) {
+                                    next.copy(cancelNotificationId = candidate.cancelNotificationId)
+                                } else {
+                                    next
+                                }
                             iterator.remove()
                         }
-                    } else if (next.notificationType == null && next.builder == null) {
+                    } else if (next.notificationType == null && next.builder == null &&
+                        next.notificationId == candidate.notificationId
+                    ) {
                         // Found a removal for this notification, supersede candidate and remove
+                        if (canCollapseAcrossWorkers) {
+                            candidate =
+                                if (next.cancelNotificationId == null && candidate.cancelNotificationId != null) {
+                                    next.copy(cancelNotificationId = candidate.cancelNotificationId)
+                                } else {
+                                    next
+                                }
+                            iterator.remove()
+                            break
+                        }
+                    } else if (next.cancelNotificationId == candidate.notificationId) {
+                        // Found a non-running notification that replaces this running notification
                         if (canCollapseAcrossWorkers) {
                             candidate = next
                             iterator.remove()
@@ -573,9 +620,12 @@ object NotificationService {
             val iterator = queue.iterator()
             while (iterator.hasNext()) {
                 val next = iterator.next()
-                if (next.taskWorker.notificationId == candidate.taskWorker.notificationId &&
+                if (next.notificationId == candidate.notificationId &&
                     next.notificationType == null && next.builder == null
                 ) {
+                    if (candidate.cancelNotificationId == null && next.cancelNotificationId != null) {
+                        candidate = candidate.copy(cancelNotificationId = next.cancelNotificationId)
+                    }
                     iterator.remove()
                 }
             }
@@ -637,7 +687,7 @@ object NotificationService {
         val notificationType = notificationTypeForTaskStatus(taskStatus)
         val groupNotificationId = taskWorker.notificationConfig?.groupNotificationId
         if (groupNotificationId?.isNotEmpty() == true) {
-            if (progress == 2.0 && timeRemaining == -1000L) {
+            if (isStatusOnlyUpdate(progress, timeRemaining)) {
                 updateGroupNotification(taskWorker, groupNotificationId, notificationType)
             } else if (notificationType == NotificationType.running && progress in 0.0..1.0) {
                 updateGroupNotification(
@@ -658,12 +708,24 @@ object NotificationService {
             NotificationType.paused -> taskWorker.notificationConfig?.paused
             NotificationType.canceled -> taskWorker.notificationConfig?.canceled
         }
+        val runningId = taskWorker.task.taskId.hashCode()
+        taskWorker.notificationId = runningId
         if (notification == null) {
-            addToNotificationQueue(taskWorker) // removes notification
+            addToNotificationQueue(
+                taskWorker,
+                notificationId = runningId,
+                cancelNotificationId = resultNotificationId(runningId)
+            ) // removes notification
             return
         }
         // need to show a notification
-        taskWorker.notificationId = taskWorker.task.taskId.hashCode()
+        val isRunning = notificationType == NotificationType.running
+        val targetNotificationId = if (isRunning) runningId else resultNotificationId(runningId)
+        val cancelId = if (isRunning) {
+            if (isStatusOnlyUpdate(progress, timeRemaining)) resultNotificationId(runningId) else null
+        } else {
+            runningId
+        }
         if (!createdNotificationChannel) {
             createNotificationChannel(taskWorker.appContext)
         }
@@ -675,12 +737,17 @@ object NotificationService {
             NotificationType.canceled -> R.drawable.outline_cancel_24
         }
         val channelId = channelFor(notificationType)
+        val isAlerting = channelId == finishedNotificationChannelId
+        val silent = appIsInForeground()
         val builder = Builder(taskWorker.appContext, channelId)
-            .setPriority(if (channelId == finishedNotificationChannelId) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_LOW)
+            .setPriority(if (isAlerting) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
             .setSmallIcon(iconDrawable)
-            .setShowWhen(notificationType != NotificationType.running)
-            .setSilent(appIsInForeground())
-        if (notificationType == NotificationType.running) {
+            .setShowWhen(!isRunning)
+            .setSilent(silent)
+        if (isAlerting && !silent) {
+            builder.setDefaults(NotificationCompat.DEFAULT_ALL)
+        }
+        if (isRunning) {
             // Keep concurrent download notifications in a stable order
             builder.setWhen(taskWorker.task.creationTime)
                 .setSortKey(taskWorker.task.taskId)
@@ -722,8 +789,14 @@ object NotificationService {
                 builder.setProgress(100, 0, true)
             }
         }
-        addNotificationActions(taskWorker, notificationType, builder)
-        addToNotificationQueue(taskWorker, notificationType, builder)
+        addNotificationActions(taskWorker, notificationType, builder, targetNotificationId)
+        addToNotificationQueue(
+            taskWorker,
+            notificationType,
+            builder,
+            notificationId = targetNotificationId,
+            cancelNotificationId = cancelId
+        )
     }
 
     /**
@@ -781,7 +854,8 @@ object NotificationService {
             groupNotifications[groupNotificationId] = groupNotification
             if (stateChange || taskWorker.runInForeground) {
                 // need to update the group notification
-                taskWorker.notificationId = groupNotification.notificationId
+                val runningId = groupNotification.notificationId
+                taskWorker.notificationId = runningId
                 val hasError = groupNotification.hasError
                 val isFinished = groupNotification.isFinished
                 // a group whose tasks were all canceled has nothing to show
@@ -789,9 +863,22 @@ object NotificationService {
                     if (hasError) groupNotification.notificationConfig.error else groupNotification.notificationConfig.complete
                 } else groupNotification.notificationConfig.running
                 if (notification == null) {
-                    addToNotificationQueueLocked(taskWorker) // removes notification
+                    addToNotificationQueueLocked(
+                        taskWorker,
+                        notificationId = runningId,
+                        cancelNotificationId = resultNotificationId(runningId)
+                    ) // removes notification
                 } else {
                     // need to show a notification
+                    val targetNotificationId =
+                        if (isFinished) resultNotificationId(runningId) else runningId
+                    val cancelId = if (isFinished) {
+                        runningId
+                    } else if (taskProgress == null) {
+                        resultNotificationId(runningId)
+                    } else {
+                        null
+                    }
                     if (!createdNotificationChannel) {
                         createNotificationChannel(taskWorker.appContext)
                     }
@@ -800,13 +887,17 @@ object NotificationService {
                     } else {
                         if (taskWorker.task.isDownloadTask()) R.drawable.outline_file_download_24 else R.drawable.outline_file_upload_24
                     }
+                    val silent = appIsInForeground()
                     val builder = Builder(
                         taskWorker.appContext,
                         if (isFinished) finishedNotificationChannelId else notificationChannelId
-                    ).setPriority(if (isFinished) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_LOW)
+                    ).setPriority(if (isFinished) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
                         .setSmallIcon(iconDrawable)
                         .setShowWhen(isFinished)
-                        .setSilent(appIsInForeground())
+                        .setSilent(silent)
+                    if (isFinished && !silent) {
+                        builder.setDefaults(NotificationCompat.DEFAULT_ALL)
+                    }
                     // title and body interpolation of tokens
                     val progress = groupNotification.progress
                     if (!isFinished) {
@@ -855,12 +946,15 @@ object NotificationService {
                         taskWorker,
                         groupNotificationType,
                         groupNotification,
-                        builder
+                        builder,
+                        targetNotificationId
                     )
                     addToNotificationQueueLocked(
                         taskWorker,
                         groupNotificationType,
-                        builder
+                        builder,
+                        notificationId = targetNotificationId,
+                        cancelNotificationId = cancelId
                     ) // shows notification
                 }
                 if (isFinished) {
@@ -885,11 +979,14 @@ object NotificationService {
      * access to [taskWorker] and the [builder]
      */
     private fun addNotificationActions(
-        taskWorker: TaskJobContext, notificationType: NotificationType, builder: Builder
+        taskWorker: TaskJobContext,
+        notificationType: NotificationType,
+        builder: Builder,
+        notificationId: Int
     ) {
         val taskJsonString = bdJson.encodeToString<Task>(taskWorker.task)
         // add tap action for all notifications
-        addTapIntent(taskWorker, taskJsonString, notificationType, builder)
+        addTapIntent(taskWorker, taskJsonString, notificationType, builder, notificationId)
         // add buttons depending on notificationType
         when (notificationType) {
             NotificationType.running -> {
@@ -904,7 +1001,7 @@ object NotificationService {
                     }
                 val cancelPendingIntent: PendingIntent = PendingIntent.getBroadcast(
                     taskWorker.appContext,
-                    taskWorker.notificationId,
+                    notificationId,
                     cancelIntent,
                     PendingIntent.FLAG_IMMUTABLE
                 )
@@ -923,7 +1020,7 @@ object NotificationService {
                     }
                     val pausePendingIntent: PendingIntent = PendingIntent.getBroadcast(
                         taskWorker.appContext,
-                        taskWorker.notificationId,
+                        notificationId,
                         pauseIntent,
                         PendingIntent.FLAG_IMMUTABLE
                     )
@@ -951,7 +1048,7 @@ object NotificationService {
                 }
                 val cancelPendingIntent: PendingIntent = PendingIntent.getBroadcast(
                     taskWorker.appContext,
-                    taskWorker.notificationId,
+                    notificationId,
                     cancelIntent,
                     PendingIntent.FLAG_IMMUTABLE
                 )
@@ -979,7 +1076,7 @@ object NotificationService {
                 }
                 val resumePendingIntent: PendingIntent = PendingIntent.getBroadcast(
                     taskWorker.appContext,
-                    taskWorker.notificationId,
+                    notificationId,
                     resumeIntent,
                     PendingIntent.FLAG_IMMUTABLE
                 )
@@ -1006,7 +1103,8 @@ object NotificationService {
         taskWorker: TaskJobContext,
         taskJsonString: String,
         notificationType: NotificationType,
-        builder: Builder
+        builder: Builder,
+        notificationId: Int
     ) {
         val tapIntent = taskWorker.appContext.packageManager.getLaunchIntentForPackage(
             taskWorker.appContext.packageName
@@ -1014,7 +1112,7 @@ object NotificationService {
         if (tapIntent != null) {
             val tapToken = NotificationTapStore.register(
                 context = taskWorker.appContext,
-                notificationId = taskWorker.notificationId,
+                notificationId = notificationId,
                 taskJson = taskJsonString,
                 notificationConfigJson = taskWorker.notificationConfigJsonString,
                 notificationTypeOrdinal = notificationType.ordinal
@@ -1025,11 +1123,11 @@ object NotificationService {
                 addCategory(Intent.CATEGORY_LAUNCHER)
                 addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 putExtra(NotificationReceiver.keyTapToken, tapToken)
-                putExtra(NotificationReceiver.keyNotificationId, taskWorker.notificationId)
+                putExtra(NotificationReceiver.keyNotificationId, notificationId)
             }
             val tapPendingIntent: PendingIntent = PendingIntent.getActivity(
                 taskWorker.appContext,
-                taskWorker.notificationId,
+                notificationId,
                 tapIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -1044,11 +1142,18 @@ object NotificationService {
         taskWorker: TaskJobContext,
         notificationType: NotificationType,
         groupNotification: GroupNotification,
-        builder: Builder
+        builder: Builder,
+        notificationId: Int
     ) {
         // add tap action for all notifications, carrying the task whose update last changed the
         // group, so the tap reaches the group's notification tap callback
-        addTapIntent(taskWorker, bdJson.encodeToString<Task>(taskWorker.task), notificationType, builder)
+        addTapIntent(
+            taskWorker,
+            bdJson.encodeToString<Task>(taskWorker.task),
+            notificationType,
+            builder,
+            notificationId
+        )
         // add cancel button for running notification
         if (notificationType == NotificationType.running) {
             val cancelBundle = Bundle().apply {
@@ -1081,9 +1186,17 @@ object NotificationService {
      */
     @SuppressLint("MissingPermission")
     private suspend fun displayNotification(
-        taskWorker: TaskJobContext, notificationType: NotificationType, builder: Builder
+        taskWorker: TaskJobContext,
+        notificationType: NotificationType,
+        builder: Builder,
+        notificationId: Int,
+        cancelNotificationId: Int? = null
     ) {
         with(NotificationManagerCompat.from(taskWorker.appContext)) {
+            if (cancelNotificationId != null) {
+                cancel(cancelNotificationId)
+                NotificationTapStore.remove(taskWorker.appContext, cancelNotificationId)
+            }
             if (!taskWorker.runInForeground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 // On Android 33+, check/ask for permission
                 val status = PermissionsService.getPermissionStatus(
@@ -1096,33 +1209,35 @@ object NotificationService {
             }
             val androidNotification = builder.build()
             if (taskWorker.runInForeground) {
-                if (notificationType == NotificationType.running && taskWorker.isActive) {
+                if (notificationType == NotificationType.running) {
+                    if (!taskWorker.isActive) {
+                        return
+                    }
                     try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                             taskWorker.setForegroundNotification(
-                                taskWorker.notificationId,
+                                notificationId,
                                 androidNotification,
                                 FOREGROUND_SERVICE_TYPE_DATA_SYNC
                             )
                         } else {
                             taskWorker.setForegroundNotification(
-                                taskWorker.notificationId, androidNotification, 0
+                                notificationId, androidNotification, 0
                             )
                         }
                     } catch (e: Exception) {
                         Log.w(TAG, "Could not set foreground notification: ${e.message}")
                         taskWorker.runInForeground = false
-                        notify(taskWorker.notificationId, androidNotification)
+                        notify(notificationId, androidNotification)
                     }
                 } else {
-                    // to prevent the 'not running' notification getting killed as the foreground
-                    // process is terminated, this notification is shown regularly, but with
-                    // a delay
-                    delay(200)
-                    notify(taskWorker.notificationId, androidNotification)
+                    // Non-running notifications use a distinct ID from the foreground/UIDT
+                    // running notification, so teardown of the foreground service or UIDT job
+                    // removes the running notification without touching this one
+                    notify(notificationId, androidNotification)
                 }
             } else {
-                notify(taskWorker.notificationId, androidNotification)
+                notify(notificationId, androidNotification)
             }
         }
     }
@@ -1164,7 +1279,7 @@ object NotificationService {
                 finishedNotificationChannelId,
                 R.string.bg_downloader_finished_notification_channel_name,
                 R.string.bg_downloader_finished_notification_channel_description,
-                NotificationManager.IMPORTANCE_DEFAULT
+                NotificationManager.IMPORTANCE_HIGH
             )
         }
         createdNotificationChannel = true
@@ -1191,6 +1306,10 @@ object NotificationService {
         }
         notificationManager.createNotificationChannel(channel)
     }
+
+    /** True when [updateNotification] was called for a status transition rather than progress */
+    private fun isStatusOnlyUpdate(progress: Double, timeRemaining: Long): Boolean =
+        progress == 2.0 && timeRemaining == -1000L
 
     /** The channel for a notification of [notificationType]: finished ones alert, others not */
     private fun channelFor(notificationType: NotificationType) =
@@ -1297,10 +1416,18 @@ object NotificationService {
     private suspend fun addToNotificationQueue(
         taskWorker: TaskJobContext,
         notificationType: NotificationType? = null,
-        builder: Builder? = null
+        builder: Builder? = null,
+        notificationId: Int = taskWorker.notificationId,
+        cancelNotificationId: Int? = null
     ) {
         mutex.withLock {
-            addToNotificationQueueLocked(taskWorker, notificationType, builder)
+            addToNotificationQueueLocked(
+                taskWorker,
+                notificationType,
+                builder,
+                notificationId,
+                cancelNotificationId
+            )
         }
     }
 
@@ -1308,28 +1435,41 @@ object NotificationService {
     private fun addToNotificationQueueLocked(
         taskWorker: TaskJobContext,
         notificationType: NotificationType? = null,
-        builder: Builder? = null
+        builder: Builder? = null,
+        notificationId: Int = taskWorker.notificationId,
+        cancelNotificationId: Int? = null
     ) {
-        if (taskWorker.notificationId != 0) {
-            if (notificationType != null && builder != null) {
-                removedNotificationIds.remove(taskWorker.notificationId)
-            } else {
-                removedNotificationIds.add(taskWorker.notificationId)
+        if (taskWorker is UIDTJobService.UIDTJobContext && taskWorker.notificationId != 0) {
+            val runningId = taskWorker.notificationId
+            if (notificationId == runningId && notificationType != null && builder != null) {
+                removedNotificationIds.remove(runningId)
+            } else if (notificationId == runningId || cancelNotificationId == runningId) {
+                removedNotificationIds.add(runningId)
             }
         }
-        pendingNotifications.add(NotificationData(taskWorker, notificationType, builder))
+        pendingNotifications.add(
+            NotificationData(
+                taskWorker = taskWorker,
+                notificationType = notificationType,
+                builder = builder,
+                notificationId = notificationId,
+                cancelNotificationId = cancelNotificationId
+            )
+        )
         queue.trySend(Unit)
     }
 
     /**
-     * Cancel a notification that was marked for removal while a UIDT job owned it,
-     * once [JobService.jobFinished] has detached the notification from the job
+     * Clean up tap state (and fallback-cancel if still present) for a UIDT job's running
+     * notification that was marked for removal before [JobService.jobFinished] ran.
+     * On API 34+, [JobService.JOB_END_NOTIFICATION_POLICY_REMOVE] removes the notification
+     * in system_server when the last associated UIDT job finishes.
      */
     fun onUIDTJobFinished(jobContext: UIDTJobService.UIDTJobContext) {
         val notificationId = jobContext.notificationId
         if (notificationId != 0 && removedNotificationIds.contains(notificationId)) {
             scope.launch {
-                // jobFinished posts to the main looper before detaching in system_server
+                // jobFinished posts to the main looper before updating system_server
                 withContext(Dispatchers.Main) {}
                 delay(200)
                 if (removedNotificationIds.remove(notificationId)) {
@@ -1348,17 +1488,23 @@ object NotificationService {
             displayNotification(
                 notificationData.taskWorker,
                 notificationData.notificationType,
-                notificationData.builder
+                notificationData.builder,
+                notificationData.notificationId,
+                notificationData.cancelNotificationId
             )
         } else {
-            // remove the notification
+            // remove the notification (and any paired notification carried in cancelNotificationId)
             with(NotificationManagerCompat.from(notificationData.taskWorker.appContext)) {
-                cancel(notificationData.taskWorker.notificationId)
+                cancel(notificationData.notificationId)
+                notificationData.cancelNotificationId?.let { cancel(it) }
             }
             NotificationTapStore.remove(
                 notificationData.taskWorker.appContext,
-                notificationData.taskWorker.notificationId
+                notificationData.notificationId
             )
+            notificationData.cancelNotificationId?.let {
+                NotificationTapStore.remove(notificationData.taskWorker.appContext, it)
+            }
         }
     }
 
@@ -1380,7 +1526,9 @@ object NotificationService {
 data class NotificationData(
     val taskWorker: TaskJobContext,
     val notificationType: NotificationType?,
-    val builder: Builder?
+    val builder: Builder?,
+    val notificationId: Int = taskWorker.notificationId,
+    val cancelNotificationId: Int? = null
 )
 
 /**

@@ -1094,7 +1094,7 @@ open class TaskRunner(
      *
      * Based on [canRunInForeground] and [contentLength] > [runInForegroundFileSize]
      */
-    fun determineRunInForeground(task: Task, contentLength: Long) {
+    suspend fun determineRunInForeground(task: Task, contentLength: Long) {
         if (context is UIDTJobService.UIDTJobContext) {
             Log.i(TAG, "TaskId ${task.taskId} will run in foreground (UIDT)")
             return
@@ -1105,9 +1105,7 @@ open class TaskRunner(
         if (runInForeground) {
             Log.i(TAG, "TaskId ${task.taskId} will run in foreground")
             if (!wasRunInForeground) {
-                CoroutineScope(Dispatchers.Default).launch {
-                    context.updateNotification(task, TaskStatus.running)
-                }
+                context.updateNotification(task, TaskStatus.running)
             }
         }
     }

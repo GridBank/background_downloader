@@ -138,7 +138,7 @@ class UIDTJobService : JobService() {
                     params,
                     notificationId,
                     notification,
-                    JobService.JOB_END_NOTIFICATION_POLICY_DETACH
+                    JobService.JOB_END_NOTIFICATION_POLICY_REMOVE
                 )
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 service.startForeground(notificationId, notification, notificationType)

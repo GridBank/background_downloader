@@ -9,6 +9,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import android.util.Log
@@ -153,6 +154,12 @@ open class TaskWorker(
             return Result.success()
         } catch (e: Exception) {
             return Result.failure()
+        } finally {
+            if (!isStopped) {
+                withContext(NonCancellable) {
+                    NotificationService.awaitDelivered(this@TaskWorker, timeoutMillis = 2000)
+                }
+            }
         }
     }
 

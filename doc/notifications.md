@@ -62,7 +62,7 @@ await FileDownloader().enqueue(DownloadTask(
 
 All tasks in group `bunchOfFiles` will now use the notification group configuration with ID `myNotificationGroup`. Any other task that uses a configuration with `groupNotificationId` set to 'myGroupNotification' will also be added to that group notification. Tapping a group notification calls the group's `taskNotificationTapCallback` with the task whose update last changed the group and the group's notification type (`running`, `complete` or `error`). `tapOpensFile` does not apply to group notifications.
 
-__On Android__, progress notifications post silently on one channel, and `complete` and `error` notifications on a second channel that alerts (sound, at the default importance), so the user hears when a task or group finishes and can mute either kind in the system settings. While the app is in the foreground both post silently. __On iOS__, a group's `complete` or `error` notification plays the default sound.
+__On Android__, progress notifications post silently on one channel, and `complete` and `error` notifications on a second channel that alerts (sound and heads-up banner, at high importance), so the user sees and hears when a task or group finishes and can mute either kind in the system settings. While the app is in the foreground both post silently. __On iOS__, a group's `complete` or `error` notification plays the default sound.
 
 A canceled task leaves the group: it no longer counts towards `{numTotal}` or `{numFinished}`, and once every task in the group is canceled the notification is removed.
 

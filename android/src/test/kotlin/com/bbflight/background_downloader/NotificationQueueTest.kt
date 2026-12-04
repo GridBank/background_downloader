@@ -4,6 +4,7 @@ import android.app.Notification
 import android.content.Context
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -141,5 +142,194 @@ class NotificationQueueTest {
         }
 
         assertFalse(NotificationService.isUndelivered(queue, inFlight = job2, taskWorker = job1))
+    }
+
+    @Test
+    fun resultNotificationIdIsDistinctAndNonZero() {
+        val inputs = listOf(0, 1, -1, 42, -42, Int.MIN_VALUE, Int.MAX_VALUE)
+        for (runningId in inputs) {
+            val resultId = NotificationService.resultNotificationId(runningId)
+            assertNotEquals("resultId must differ from runningId $runningId", runningId, resultId)
+            assertNotEquals("resultId must be non-zero for runningId $runningId", 0, resultId)
+        }
+    }
+
+    @Test
+    fun sameWorkerCompleteSupersedesUnshownRunningNotification() {
+        val runningId = 42
+        val resultId = NotificationService.resultNotificationId(runningId)
+        val job1 = FakeJobContext(notificationId = runningId, runInForeground = true)
+
+        val running = NotificationData(job1, NotificationType.running, null, notificationId = runningId)
+        val complete = NotificationData(
+            job1,
+            NotificationType.complete,
+            null,
+            notificationId = resultId,
+            cancelNotificationId = runningId
+        )
+
+        val queue = ArrayDeque<NotificationData>().apply {
+            add(running)
+            add(complete)
+        }
+
+        val first = NotificationService.dequeueNextNotificationLocked(queue)
+        assertSame(complete, first)
+        assertEquals(0, queue.size)
+    }
+
+    @Test
+    fun otherForegroundWorkerCompleteDoesNotCollapseRunningNotification() {
+        val runningId = 42
+        val resultId = NotificationService.resultNotificationId(runningId)
+        val job1 = FakeJobContext(notificationId = runningId, runInForeground = true)
+        val job2 = FakeJobContext(notificationId = runningId, runInForeground = true)
+
+        val running = NotificationData(job1, NotificationType.running, null, notificationId = runningId)
+        val complete = NotificationData(
+            job2,
+            NotificationType.complete,
+            null,
+            notificationId = resultId,
+            cancelNotificationId = runningId
+        )
+
+        val queue = ArrayDeque<NotificationData>().apply {
+            add(running)
+            add(complete)
+        }
+
+        val first = NotificationService.dequeueNextNotificationLocked(queue)
+        val second = NotificationService.dequeueNextNotificationLocked(queue)
+        assertSame(running, first)
+        assertSame(complete, second)
+        assertEquals(0, queue.size)
+    }
+
+    @Test
+    fun nonForegroundCompleteSupersedesOtherNonForegroundRunningNotification() {
+        val runningId = 42
+        val resultId = NotificationService.resultNotificationId(runningId)
+        val worker1 = FakeJobContext(notificationId = runningId, runInForeground = false)
+        val worker2 = FakeJobContext(notificationId = runningId, runInForeground = false)
+
+        val running = NotificationData(worker1, NotificationType.running, null, notificationId = runningId)
+        val complete = NotificationData(
+            worker2,
+            NotificationType.complete,
+            null,
+            notificationId = resultId,
+            cancelNotificationId = runningId
+        )
+
+        val queue = ArrayDeque<NotificationData>().apply {
+            add(running)
+            add(complete)
+        }
+
+        val first = NotificationService.dequeueNextNotificationLocked(queue)
+        assertSame(complete, first)
+        assertEquals(0, queue.size)
+    }
+
+    @Test
+    fun mergingRunningUpdatePreservesCancelNotificationId() {
+        val runningId = 42
+        val resultId = NotificationService.resultNotificationId(runningId)
+        val job1 = FakeJobContext(notificationId = runningId, runInForeground = true)
+
+        val initialRunning = NotificationData(
+            job1,
+            NotificationType.running,
+            null,
+            notificationId = runningId,
+            cancelNotificationId = resultId
+        )
+        val progressUpdate = NotificationData(
+            job1,
+            NotificationType.running,
+            null,
+            notificationId = runningId,
+            cancelNotificationId = null
+        )
+
+        val queue = ArrayDeque<NotificationData>().apply {
+            add(initialRunning)
+            add(progressUpdate)
+        }
+
+        val dequeued = NotificationService.dequeueNextNotificationLocked(queue)
+        assertEquals(runningId, dequeued?.notificationId)
+        assertEquals(resultId, dequeued?.cancelNotificationId)
+        assertEquals(NotificationType.running, dequeued?.notificationType)
+        assertEquals(0, queue.size)
+    }
+
+    @Test
+    fun mergingRunningUpdateIntoRemovalPreservesCancelNotificationId() {
+        val runningId = 42
+        val resultId = NotificationService.resultNotificationId(runningId)
+        val worker = FakeJobContext(notificationId = runningId, runInForeground = false)
+
+        val initialRunning = NotificationData(
+            worker,
+            NotificationType.running,
+            null,
+            notificationId = runningId,
+            cancelNotificationId = resultId
+        )
+        val removal = NotificationData(
+            worker,
+            notificationType = null,
+            builder = null,
+            notificationId = runningId,
+            cancelNotificationId = null
+        )
+
+        val queue = ArrayDeque<NotificationData>().apply {
+            add(initialRunning)
+            add(removal)
+        }
+
+        val dequeued = NotificationService.dequeueNextNotificationLocked(queue)
+        assertNull(dequeued?.notificationType)
+        assertNull(dequeued?.builder)
+        assertEquals(runningId, dequeued?.notificationId)
+        assertEquals(resultId, dequeued?.cancelNotificationId)
+        assertEquals(0, queue.size)
+    }
+
+    @Test
+    fun deduplicatingRemovalsPreservesCancelNotificationId() {
+        val runningId = 42
+        val resultId = NotificationService.resultNotificationId(runningId)
+        val worker = FakeJobContext(notificationId = runningId, runInForeground = false)
+
+        val firstRemoval = NotificationData(
+            worker,
+            notificationType = null,
+            builder = null,
+            notificationId = runningId,
+            cancelNotificationId = null
+        )
+        val secondRemoval = NotificationData(
+            worker,
+            notificationType = null,
+            builder = null,
+            notificationId = runningId,
+            cancelNotificationId = resultId
+        )
+
+        val queue = ArrayDeque<NotificationData>().apply {
+            add(firstRemoval)
+            add(secondRemoval)
+        }
+
+        val dequeued = NotificationService.dequeueNextNotificationLocked(queue)
+        assertNull(dequeued?.notificationType)
+        assertEquals(runningId, dequeued?.notificationId)
+        assertEquals(resultId, dequeued?.cancelNotificationId)
+        assertEquals(0, queue.size)
     }
 }

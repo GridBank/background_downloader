@@ -1,9 +1,9 @@
 package com.bbflight.background_downloader
 
 import android.content.Context
-import androidx.core.app.NotificationManagerCompat
 import androidx.work.WorkerParameters
-import kotlinx.serialization.json.Json
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 /**
  * Worker that updates the notification for a task, given a
@@ -34,13 +34,19 @@ class UpdateNotificationWorker(applicationContext: Context, workerParams: Worker
         notificationId = task.taskId.hashCode()
         if (taskStatusOrdinal == -1) {
             // delete notification
-            with(NotificationManagerCompat.from(applicationContext)) {
-                cancel(notificationId)
-            }
+            NotificationService.cancelNotificationPair(applicationContext, notificationId)
         } else {
             // update notification for this taskStatus
             val taskStatus = TaskStatus.entries[taskStatusOrdinal]
             NotificationService.updateNotification(this, taskStatus)
+            if (!isStopped && (taskStatus.isFinalState() || taskStatus == TaskStatus.paused)) {
+                withContext(NonCancellable) {
+                    NotificationService.awaitDelivered(
+                        this@UpdateNotificationWorker,
+                        timeoutMillis = 2000
+                    )
+                }
+            }
         }
         return Result.success()
     }
